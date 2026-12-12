@@ -1,56 +1,151 @@
-#ifndef SHARED_IPC_H
-#define SHARED_IPC_H
+#include <stdlib.h>
+#include <pthread.h>
+#include <sys/siginfo.h>
+#include "shared_ipc.h"
 
-#include <stdint.h>
-#include <stdbool.h>
+#define RING_SIZE       8
+#define RACE_WINDOW_US  20000      /* baseline only: widens the unprotected window */
 
-// UNIVERSAL QNX IPC CHANNEL NAMES & SECURITY TOKEN
-#define IPC_BROKER_CHANNEL      "flood_mitigation_broker"
-#define IPC_ACTUATOR_CHANNEL    "flood_actuator_ctrl"
-#define IPC_TELEMETRY_CHANNEL   "flood_telemetry_genai"
+static sensor_msg_t ring[RING_SIZE];
+static int  head = 0, tail = 0, count = 0;
+static long produced = 0, consumed = 0, dropped = 0, race_errors = 0;
+static int  mode, broker_coid;
+static pthread_mutex_t mtx = PTHREAD_MUTEX_INITIALIZER;
 
-#define IPC_SECURITY_MAGIC      0x53444731  // "SDG1"
+/* the mutex is only used in resolution mode */
+#define LOCK()   do { if (mode == MODE_RESOLUTION) pthread_mutex_lock(&mtx);   } while (0)
+#define UNLOCK() do { if (mode == MODE_RESOLUTION) pthread_mutex_unlock(&mtx); } while (0)
 
-// UNIVERSAL QNX IPC MESSAGE STRUCTURES
+/* ---------- ring buffer ---------- */
+static void ring_push(sensor_msg_t m)
+{
+    LOCK();
+    int c = count;                                   /* read */
+    if (c >= RING_SIZE) { dropped++; UNLOCK(); return; }
+    ring[head] = m;
+    head = (head + 1) % RING_SIZE;
+    if (mode == MODE_BASELINE) usleep(RACE_WINDOW_US);   /* consumer can interleave here */
+    count = c + 1;                                   /* write (may overwrite consumer's update) */
+    produced++;
+    UNLOCK();
+}
 
-// 1. Sensor Data Payload (Member 1 -> Member 3 -> Member 4)
-typedef struct {
-    uint32_t auth_token;        // Must match IPC_SECURITY_MAGIC
-    int node_id;
+static int ring_pop(sensor_msg_t *m)
+{
+    int ok = 0;
+    LOCK();
+    if (count > 0) {
+        *m = ring[tail];
+        tail = (tail + 1) % RING_SIZE;
+        int c = count;
+        if (mode == MODE_BASELINE) usleep(RACE_WINDOW_US);
+        count = c - 1;
+        consumed++;
+        ok = 1;
+    }
+    if (count != produced - consumed) {              /* integrity check */
+        race_errors++;
+        count = produced - consumed;                 /* resync so the run continues */
+    }
+    UNLOCK();
+    return ok;
+}
 
-    bool is_raining;            // Rain sensor (YL-83)
-    float water_dist_cm;        // Ultrasonic 1: distance to water surface
-    float trash_dist_cm;        // Ultrasonic 2: distance to bin contents
-    float temperature_c;        // DHT11 temperature
-    float humidity_pct;         // DHT11 humidity
+/* ---------- consumer thread: send to broker ---------- */
+static void *consumer(void *arg)
+{
+    sensor_msg_t m;
+    (void)arg;
+    for (;;) {
+        if (ring_pop(&m)) {
+            MsgSend(broker_coid, &m, sizeof(m), NULL, 0);
+            printf("[sensor] rain=%d water=%.1fcm(%d) bin=%.1fcm(%d) conveyor=%d | race_errors=%ld dropped=%ld\n",
+                   m.is_raining, m.water_dist_cm, m.water_status,
+                   m.trash_dist_cm, m.bin_status, m.request_conveyor_run,
+                   race_errors, dropped);
+        }
+        usleep(50000);
+    }
+    return NULL;
+}
 
-    int water_status;           // 0 = Safe, 1 = Warning, 2 = Danger
-    int bin_status;             // 0 = Empty, 1 = Warning, 2 = Attention, 3 = Full
-    bool request_conveyor_run;  // True if raining & bin not full
-    uint64_t timestamp_ms;
-} sensor_msg_t;
+/* ---------- simulated sensors: noise + injected faults ---------- */
+static float noise(float r) { return ((float)rand() / RAND_MAX * 2 - 1) * r; }
 
-// 2. Actuator Command Payload (Member 3 -> Member 2 -> Member 4)
-typedef struct {
-    uint32_t auth_token;        // Must match IPC_SECURITY_MAGIC
-    int servo_cmd;              // 0 = OFF, 1 = SLOW, 2 = NORMAL
-    int water_alert_level;      // 0 = Safe, 1 = Warning, 2 = Danger
-    int bin_alert_level;        // 0 = Empty, 1 = Warning, 2 = Attention, 3 = Full
-    int buzzer_sec;             // 0, 3, or 5 seconds
-} actuator_msg_t;
+static void read_sensors(sensor_msg_t *m)
+{
+    static float water = 100, trash = 50;            /* true values (cm) */
+    static int tick = 0;
 
-// 3. Telemetry Bundle Payload (Member 3 -> Member 4)
-typedef struct {
-    sensor_msg_t sensor;
-    actuator_msg_t actuator;
-    bool integrity_verified;
-} telemetry_msg_t;
+    m->is_raining = (tick % 60 >= 20 && tick % 60 < 50);   /* storm every 6 s */
+    tick++;
 
-// 4. Universal IPC Reply
-typedef struct {
-    int status_code;            // 0 = OK, -1 = Rejected
-    int applied_servo;          // Echoes active servo state
-    int applied_buzzer_sec;     // Echoes active buzzer duration
-} ipc_reply_t;
+    water += m->is_raining ? -3.0f : 1.5f;           /* rain -> water rises (distance drops) */
+    if (water > 100) water = 100;
+    if (water < 3)   water = 3;
+    trash -= 0.3f;
+    if (trash < 5) trash = 50;                       /* bin emptied */
 
-#endif // SHARED_IPC_H
+    m->water_dist_cm = water + noise(1);
+    m->trash_dist_cm = trash + noise(1);
+    m->temperature_c = 30 + noise(2);
+    m->humidity_pct  = (m->is_raining ? 90 : 65) + noise(3);
+
+    if (rand() % 100 < 5) m->water_dist_cm = 999;    /* injected ultrasonic fault */
+}
+
+int main(int argc, char *argv[])
+{
+    mode = get_mode(argc, argv);
+    srand(time(NULL));
+    printf("[sensor] mode = %s\n", mode == MODE_RESOLUTION ? "RESOLUTION (mutex)" : "BASELINE (no mutex)");
+
+    broker_coid = connect_retry(IPC_BROKER_CHANNEL);
+
+    /* periodic POSIX timer -> pulse on our own channel */
+    int chid = ChannelCreate(0);
+    int coid = ConnectAttach(0, 0, chid, _NTO_SIDE_CHANNEL, 0);
+    struct sigevent ev;
+    SIGEV_PULSE_INIT(&ev, coid, SIGEV_PULSE_PRIO_INHERIT, PULSE_CODE_TIMER, 0);
+    timer_t tid;
+    timer_create(CLOCK_MONOTONIC, &ev, &tid);
+    struct itimerspec its = { {0, PERIOD_MS * 1000000L}, {0, PERIOD_MS * 1000000L} };
+    timer_settime(tid, 0, &its, NULL);
+
+    pthread_t th;
+    pthread_create(&th, NULL, consumer, NULL);
+
+    float good_water = 100;                          /* last valid water reading */
+    struct _pulse p;
+
+    for (;;) {
+        if (MsgReceivePulse(chid, &p, sizeof(p), NULL) == -1) continue;
+
+        sensor_msg_t m;
+        memset(&m, 0, sizeof(m));
+        m.auth_token = IPC_SECURITY_MAGIC;
+        m.node_id    = 1;
+        read_sensors(&m);
+
+        /* filter: reject out-of-range reading (HC-SR04 ~2-400 cm), smooth the rest */
+        if (m.water_dist_cm < 2 || m.water_dist_cm > 400)
+            MsgSendPulse(broker_coid, SIGEV_PULSE_PRIO_INHERIT, PULSE_CODE_ANOMALY, ANOMALY_FAULT);
+        else
+            good_water = 0.5f * good_water + 0.5f * m.water_dist_cm;
+        m.water_dist_cm = good_water;
+
+        /* classify (context-aware: warn earlier while raining) */
+        float warn = m.is_raining ? 35 : 25;
+        m.water_status = (good_water <= 10) ? 2 : (good_water <= warn) ? 1 : 0;
+        m.bin_status   = (m.trash_dist_cm <= 10) ? 3 : (m.trash_dist_cm <= 20) ? 2
+                       : (m.trash_dist_cm <= 30) ? 1 : 0;
+        m.request_conveyor_run = m.is_raining && m.bin_status != 3;
+        m.timestamp_ms = now_us() / 1000;
+
+        if (m.water_status == 2)
+            MsgSendPulse(broker_coid, SIGEV_PULSE_PRIO_INHERIT, PULSE_CODE_ANOMALY, ANOMALY_DANGER);
+
+        ring_push(m);
+    }
+    return 0;
+}
