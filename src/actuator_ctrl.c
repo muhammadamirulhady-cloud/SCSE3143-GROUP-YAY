@@ -133,6 +133,8 @@ int main(int argc, char *argv[])
     pthread_mutexattr_init(&ma);
     if (mode == MODE_RESOLUTION)
         pthread_mutexattr_setprotocol(&ma, PTHREAD_PRIO_INHERIT);
+    else                                         
+        pthread_mutexattr_setprotocol(&ma, PTHREAD_PRIO_NONE);
     pthread_mutex_init(&log_mtx, &ma);
 
     name_attach_t *att = name_attach(NULL, IPC_ACTUATOR_CHANNEL, 0);
