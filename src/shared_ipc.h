@@ -1,151 +1,131 @@
-#include <stdlib.h>
-#include <pthread.h>
-#include <sys/siginfo.h>
-#include "shared_ipc.h"
+/*
+ * shared_ipc.h - shared by ALL members (put a copy in every project's src folder)
+ * SDG 11: Smart Urban Flood Mitigation & Autonomous Drainage (QNX SIL)
+ *
+ * Data flow:
+ *   sensor_node (M1) --sensor_msg_t--> ipc_security_broker (M3)
+ *   ipc_security_broker --actuator_msg_t--> actuator_ctrl (M2)
+ *   ipc_security_broker --telemetry_msg_t--> telemetry_genai_client (M4) --UDP/JSON--> host
+ */
+#ifndef SHARED_IPC_H
+#define SHARED_IPC_H
 
-#define RING_SIZE       8
-#define RACE_WINDOW_US  20000      /* baseline only: widens the unprotected window */
+#include <stdio.h>
+#include <stdint.h>
+#include <stdbool.h>
+#include <string.h>
+#include <errno.h>
+#include <time.h>
+#include <unistd.h>
+#include <sys/neutrino.h>
+#include <sys/dispatch.h>
 
-static sensor_msg_t ring[RING_SIZE];
-static int  head = 0, tail = 0, count = 0;
-static long produced = 0, consumed = 0, dropped = 0, race_errors = 0;
-static int  mode, broker_coid;
-static pthread_mutex_t mtx = PTHREAD_MUTEX_INITIALIZER;
+/* ---------- channel names + security token ---------- */
+#define IPC_BROKER_CHANNEL     "flood_mitigation_broker"
+#define IPC_ACTUATOR_CHANNEL   "flood_actuator_ctrl"
+#define IPC_TELEMETRY_CHANNEL  "flood_telemetry_genai"
+#define IPC_SECURITY_MAGIC     0x53444731      /* "SDG1" */
 
-/* the mutex is only used in resolution mode */
-#define LOCK()   do { if (mode == MODE_RESOLUTION) pthread_mutex_lock(&mtx);   } while (0)
-#define UNLOCK() do { if (mode == MODE_RESOLUTION) pthread_mutex_unlock(&mtx); } while (0)
+/* ---------- pulses (sensor -> broker anomaly interrupt) ---------- */
+#define PULSE_CODE_TIMER       (_PULSE_CODE_MINAVAIL + 1)
+#define PULSE_CODE_ANOMALY     (_PULSE_CODE_MINAVAIL + 2)
+#define ANOMALY_FAULT          1               /* pulse value: bad sensor reading */
+#define ANOMALY_DANGER         2               /* pulse value: flood danger       */
 
-/* ---------- ring buffer ---------- */
-static void ring_push(sensor_msg_t m)
+/* ---------- real-time parameters ---------- */
+#define PERIOD_MS              100             /* sensor period Ti            */
+#define DEADLINE_US            20000           /* actuator relative deadline Di */
+
+/* ---------- message structures ---------- */
+typedef struct {                               /* M1 -> M3 */
+    uint32_t auth_token;                       /* must be IPC_SECURITY_MAGIC */
+    int      node_id;
+    bool     is_raining;
+    float    water_dist_cm;                    /* smaller = higher water */
+    float    trash_dist_cm;                    /* smaller = fuller bin   */
+    float    temperature_c;
+    float    humidity_pct;
+    int      water_status;                     /* 0 Safe, 1 Warning, 2 Danger */
+    int      bin_status;                       /* 0 Empty, 1 Warning, 2 Attention, 3 Full */
+    bool     request_conveyor_run;
+    uint64_t timestamp_ms;
+} sensor_msg_t;
+
+typedef struct {                               /* M3 -> M2 */
+    uint32_t auth_token;
+    int      servo_cmd;                        /* 0 OFF, 1 SLOW, 2 NORMAL */
+    int      water_alert_level;
+    int      bin_alert_level;
+    int      buzzer_sec;                       /* 0, 3 or 5 */
+} actuator_msg_t;
+
+typedef struct {                               /* M3 -> M4 */
+    sensor_msg_t   sensor;
+    actuator_msg_t actuator;
+    bool           integrity_verified;
+} telemetry_msg_t;
+
+typedef struct {                               /* reply from broker / actuator / telemetry */
+    int status_code;                           /* 0 = OK, -1 = rejected */
+    int applied_servo;
+    int applied_buzzer_sec;
+} ipc_reply_t;
+
+/* receive buffer big enough for any message or pulse */
+typedef union {
+    uint16_t        type;
+    struct _pulse   pulse;
+    sensor_msg_t    sensor;
+    actuator_msg_t  act;
+    telemetry_msg_t tel;
+} ipc_buf_t;
+
+/* ---------- helpers ---------- */
+#define MODE_BASELINE    0                     /* concurrency problem present */
+#define MODE_RESOLUTION  1                     /* QNX fix applied             */
+
+/* usage: ./program [baseline|resolution]  (default = baseline) */
+static inline int get_mode(int argc, char *argv[])
 {
-    LOCK();
-    int c = count;                                   /* read */
-    if (c >= RING_SIZE) { dropped++; UNLOCK(); return; }
-    ring[head] = m;
-    head = (head + 1) % RING_SIZE;
-    if (mode == MODE_BASELINE) usleep(RACE_WINDOW_US);   /* consumer can interleave here */
-    count = c + 1;                                   /* write (may overwrite consumer's update) */
-    produced++;
-    UNLOCK();
+    return (argc > 1 && strcmp(argv[1], "resolution") == 0) ? MODE_RESOLUTION : MODE_BASELINE;
 }
 
-static int ring_pop(sensor_msg_t *m)
+static inline uint64_t now_us(void)
 {
-    int ok = 0;
-    LOCK();
-    if (count > 0) {
-        *m = ring[tail];
-        tail = (tail + 1) % RING_SIZE;
-        int c = count;
-        if (mode == MODE_BASELINE) usleep(RACE_WINDOW_US);
-        count = c - 1;
-        consumed++;
-        ok = 1;
+    struct timespec ts;
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    return (uint64_t)ts.tv_sec * 1000000ULL + ts.tv_nsec / 1000;
+}
+
+/* keep trying until the other process has started */
+static inline int connect_retry(const char *name)
+{
+    int coid;
+    while ((coid = name_open(name, 0)) == -1) {
+        printf("waiting for %s ...\n", name);
+        sleep(1);
     }
-    if (count != produced - consumed) {              /* integrity check */
-        race_errors++;
-        count = produced - consumed;                 /* resync so the run continues */
+    return coid;
+}
+
+/* Handles QNX housekeeping messages for name_attach servers.
+   Returns 1 if the message was housekeeping (already handled -> 'continue'). */
+static inline int ipc_housekeeping(int rcvid, ipc_buf_t *b)
+{
+    if (rcvid == 0) {                                   /* a pulse */
+        if (b->pulse.code == _PULSE_CODE_DISCONNECT)
+            ConnectDetach(b->pulse.scoid);
+        return 1;
     }
-    UNLOCK();
-    return ok;
-}
-
-/* ---------- consumer thread: send to broker ---------- */
-static void *consumer(void *arg)
-{
-    sensor_msg_t m;
-    (void)arg;
-    for (;;) {
-        if (ring_pop(&m)) {
-            MsgSend(broker_coid, &m, sizeof(m), NULL, 0);
-            printf("[sensor] rain=%d water=%.1fcm(%d) bin=%.1fcm(%d) conveyor=%d | race_errors=%ld dropped=%ld\n",
-                   m.is_raining, m.water_dist_cm, m.water_status,
-                   m.trash_dist_cm, m.bin_status, m.request_conveyor_run,
-                   race_errors, dropped);
-        }
-        usleep(50000);
+    if (b->type == _IO_CONNECT) {                       /* sent by name_open() */
+        MsgReply(rcvid, EOK, NULL, 0);
+        return 1;
     }
-    return NULL;
-}
-
-/* ---------- simulated sensors: noise + injected faults ---------- */
-static float noise(float r) { return ((float)rand() / RAND_MAX * 2 - 1) * r; }
-
-static void read_sensors(sensor_msg_t *m)
-{
-    static float water = 100, trash = 50;            /* true values (cm) */
-    static int tick = 0;
-
-    m->is_raining = (tick % 60 >= 20 && tick % 60 < 50);   /* storm every 6 s */
-    tick++;
-
-    water += m->is_raining ? -3.0f : 1.5f;           /* rain -> water rises (distance drops) */
-    if (water > 100) water = 100;
-    if (water < 3)   water = 3;
-    trash -= 0.3f;
-    if (trash < 5) trash = 50;                       /* bin emptied */
-
-    m->water_dist_cm = water + noise(1);
-    m->trash_dist_cm = trash + noise(1);
-    m->temperature_c = 30 + noise(2);
-    m->humidity_pct  = (m->is_raining ? 90 : 65) + noise(3);
-
-    if (rand() % 100 < 5) m->water_dist_cm = 999;    /* injected ultrasonic fault */
-}
-
-int main(int argc, char *argv[])
-{
-    mode = get_mode(argc, argv);
-    srand(time(NULL));
-    printf("[sensor] mode = %s\n", mode == MODE_RESOLUTION ? "RESOLUTION (mutex)" : "BASELINE (no mutex)");
-
-    broker_coid = connect_retry(IPC_BROKER_CHANNEL);
-
-    /* periodic POSIX timer -> pulse on our own channel */
-    int chid = ChannelCreate(0);
-    int coid = ConnectAttach(0, 0, chid, _NTO_SIDE_CHANNEL, 0);
-    struct sigevent ev;
-    SIGEV_PULSE_INIT(&ev, coid, SIGEV_PULSE_PRIO_INHERIT, PULSE_CODE_TIMER, 0);
-    timer_t tid;
-    timer_create(CLOCK_MONOTONIC, &ev, &tid);
-    struct itimerspec its = { {0, PERIOD_MS * 1000000L}, {0, PERIOD_MS * 1000000L} };
-    timer_settime(tid, 0, &its, NULL);
-
-    pthread_t th;
-    pthread_create(&th, NULL, consumer, NULL);
-
-    float good_water = 100;                          /* last valid water reading */
-    struct _pulse p;
-
-    for (;;) {
-        if (MsgReceivePulse(chid, &p, sizeof(p), NULL) == -1) continue;
-
-        sensor_msg_t m;
-        memset(&m, 0, sizeof(m));
-        m.auth_token = IPC_SECURITY_MAGIC;
-        m.node_id    = 1;
-        read_sensors(&m);
-
-        /* filter: reject out-of-range reading (HC-SR04 ~2-400 cm), smooth the rest */
-        if (m.water_dist_cm < 2 || m.water_dist_cm > 400)
-            MsgSendPulse(broker_coid, SIGEV_PULSE_PRIO_INHERIT, PULSE_CODE_ANOMALY, ANOMALY_FAULT);
-        else
-            good_water = 0.5f * good_water + 0.5f * m.water_dist_cm;
-        m.water_dist_cm = good_water;
-
-        /* classify (context-aware: warn earlier while raining) */
-        float warn = m.is_raining ? 35 : 25;
-        m.water_status = (good_water <= 10) ? 2 : (good_water <= warn) ? 1 : 0;
-        m.bin_status   = (m.trash_dist_cm <= 10) ? 3 : (m.trash_dist_cm <= 20) ? 2
-                       : (m.trash_dist_cm <= 30) ? 1 : 0;
-        m.request_conveyor_run = m.is_raining && m.bin_status != 3;
-        m.timestamp_ms = now_us() / 1000;
-
-        if (m.water_status == 2)
-            MsgSendPulse(broker_coid, SIGEV_PULSE_PRIO_INHERIT, PULSE_CODE_ANOMALY, ANOMALY_DANGER);
-
-        ring_push(m);
+    if (b->type > _IO_BASE && b->type <= _IO_MAX) {     /* other QNX io message */
+        MsgError(rcvid, ENOSYS);
+        return 1;
     }
     return 0;
 }
+
+#endif /* SHARED_IPC_H */
